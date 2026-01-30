@@ -1,0 +1,6 @@
+install.packages("shiny")
+install.packages("patchwork")
+install.packages("tidyverse")
+install.packages("UpSetR")
+install.packages("ComplexUpset")
+install.packages(c("shinylive", "httpuv"))
