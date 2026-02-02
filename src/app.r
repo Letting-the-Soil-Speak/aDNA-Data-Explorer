@@ -5,6 +5,7 @@ library(readr)
 library(DT)
 library(stringr)
 library(ggplot2)
+library(patchwork)  # for side-by-side plot composition
 
 options(shiny.maxRequestSize = 500 * 1024^2)  # 500 MB
 
@@ -12,14 +13,23 @@ ui <- fluidPage(
   titlePanel("CSV Taxa Comparison Tool"),
   
   sidebarLayout(
+    
     sidebarPanel(
       fileInput("target", "Upload Target CSV", accept = ".csv"),
+      tags$small("This CSV should be a large master spreadsheet of the data.", style = "color:#555; display:block; margin-top:-8px; margin-bottom:10px;"),
       
       # Optional Search CSV
       fileInput(
         "search_csv",
         "Upload Search CSV (optional: names and/or taxid_at_target_level)",
         accept = ".csv", multiple = FALSE
+      ),
+      # <-- MOVED: Search CSV instructions directly under the Search CSV input -->
+      tags$div(
+        style = "color:#555; margin-top:-8px; margin-bottom:10px;",
+        "If provided, the Search CSV may contain Latin names (any of Domain→Species) ",
+        "and/or numeric tax IDs (matched to taxid_at_target_level). Detection is automatic. ",
+        "If no Search CSV is uploaded, no search is applied (all rows are kept)."
       ),
       
       radioButtons(
@@ -28,14 +38,9 @@ ui <- fluidPage(
                     "Threshold filter" = "threshold")
       ),
       
-      # Search instructions + invert toggle
+      # Search instructions + invert toggle (kept, but removed the old helpText from here)
       conditionalPanel(
         condition = "input.mode == 'search'",
-        helpText(
-          "If provided, the Search CSV may contain Latin names (any of Domain→Species) ",
-          "and/or numeric tax IDs (matched to taxid_at_target_level). Detection is automatic. ",
-          "If no Search CSV is uploaded, no search is applied (all rows are kept)."
-        ),
         checkboxInput(
           "invertMatches",
           "Invert matches (keep non-matching rows)",
@@ -45,14 +50,14 @@ ui <- fluidPage(
           tags$summary("Search CSV format (click to expand)"),
           tags$div(
             HTML(paste0(
-              "<ul>",
-              "<li><b>Recommended headers</b>: <code>Domain</code>, <code>Kingdom</code>, <code>Phylum</code>, <code>Class</code>, ",
-              "<code>Order</code>, <code>Family</code>, <code>Genus</code>, <code>Species</code>, ",
-              "and/or <code>taxid_at_target_level</code>.</li>",
-              "<li><b>Matching</b>: exact, case-insensitive for names; tax IDs must be all digits.</li>",
-              "<li><b>Multiple columns/rows supported</b>: all non-empty cells in the file are collected as search tokens.</li>",
-              "<li><b>Examples</b>:</li>",
-              "</ul>"
+              "&lt;ul&gt;",
+              "&lt;li&gt;&lt;b&gt;Recommended headers&lt;/b&gt;: &lt;code&gt;Domain&lt;/code&gt;, &lt;code&gt;Kingdom&lt;/code&gt;, &lt;code&gt;Phylum&lt;/code&gt;, &lt;code&gt;Class&lt;/code&gt;, ",
+              "&lt;code&gt;Order&lt;/code&gt;, &lt;code&gt;Family&lt;/code&gt;, &lt;code&gt;Genus&lt;/code&gt;, &lt;code&gt;Species&lt;/code&gt;, ",
+              "and/or &lt;code&gt;taxid_at_target_level&lt;/code&gt;.&lt;/li&gt;",
+              "&lt;li&gt;&lt;b&gt;Matching&lt;/b&gt;: exact, case-insensitive for names; tax IDs must be all digits.&lt;/li&gt;",
+              "&lt;li&gt;&lt;b&gt;Multiple columns/rows supported&lt;/b&gt;: all non-empty cells in the file are collected as search tokens.&lt;/li&gt;",
+              "&lt;li&gt;&lt;b&gt;Examples&lt;/b&gt;:&lt;/li&gt;",
+              "&lt;/ul&gt;"
             )),
             tags$pre(
               "taxid_at_target_level\n",
@@ -78,6 +83,7 @@ ui <- fluidPage(
         )
       ),
       
+      
       conditionalPanel(
         condition = "input.mode == 'threshold'",
         selectInput("column", "Column to filter:",
@@ -95,26 +101,21 @@ ui <- fluidPage(
       downloadButton("downloadNonTargets", "Download Non-target(s) CSV")
     ),
     
+    
     mainPanel(
       h3("Summary"),
       tableOutput("summaryTable"),
       hr(),
       h3("Damage Score Heatmap (per target token)"),
-      helpText("Rows = sample_id, Columns = ds_avg and DS bins; ds_avg shows mean per sample; DS_* bins show sums per sample."),
+      helpText("Rows = damage metrics (ds_avg and DS bins), Columns = sample_id. ds_avg shows mean per sample; DS_* bins show sums per sample."),
       conditionalPanel(
         condition = "input.mode == 'search'",
-        checkboxInput(
-          "hide_ds1minus",
-          "Hide DS_1minus from heatmap",
-          value = FALSE
-        ),
-        checkboxInput(
-          "hide_dsavg",
-          "Hide ds_avg from heatmap",
-          value = FALSE
-        )
+        checkboxInput("hide_ds1minus", "Hide DS_1minus from heatmap", FALSE),
+        checkboxInput("hide_dsavg",   "Hide ds_avg from heatmap",   FALSE),
+        # High-quality PNG download
+        downloadButton("downloadHeatmap", "Download heatmap (PNG, 300 dpi)")
       ),
-      plotOutput("heatmap", height = "650px")
+      plotOutput("heatmap", height = "800px")
     )
   )
 )
@@ -395,45 +396,108 @@ server <- function(input, output, session) {
     results()$counts
   }, digits = 4)
   
-  output$heatmap <- renderPlot({
+  # Reusable plot object so we can render and also export
+  heatmap_plot <- reactive({
     req(results())
     df <- results()$heatmap_df
     
     validate(
       need(input$mode == "search", "Heatmap is available in 'Search by CSV' mode."),
-      need(!is.null(df) && nrow(df) > 0,
-           "Upload a Search CSV with tokens that match rows to see the heatmap.")
+      need(!is.null(df) && nrow(df) > 0, "Upload a Search CSV with tokens that match rows to see the heatmap.")
     )
     
-    # --- Make sample_id discrete to avoid numeric gaps (e.g., phantom '6') ---
+    # Discrete sample_id (avoid numeric gaps)
     df$sample_id <- as.character(df$sample_id)
     sample_levels <- sort(unique(df$sample_id))
     df$sample_id <- factor(df$sample_id, levels = sample_levels)
     
-    # --- Metric ordering list (global order) ---
+    # Metric ordering / filtering (honor toggles)
     METRIC_COLS <- c(
       "ds_avg",
       "DS_1minus","DS_1to2","DS_2to3","DS_3to4","DS_4to5",
       "DS_5to6","DS_6to7","DS_7to8","DS_8to9","DS_9to10","DS_10plus"
     )
     
-    # --- Apply toggle-based filtering just before plotting (this is where reactivity happens) ---
     metrics_to_drop <- character(0)
     if (isTRUE(input$hide_ds1minus)) metrics_to_drop <- c(metrics_to_drop, "DS_1minus")
     if (isTRUE(input$hide_dsavg))    metrics_to_drop <- c(metrics_to_drop, "ds_avg")
     
-    # NOTE: df$metric holds the names after pivot_longer; they must match exactly the strings above.
-    df <- df %>% dplyr::filter(!metric %in% metrics_to_drop)
+    df <- dplyr::filter(df, !metric %in% metrics_to_drop)
     
     validate(
       need(nrow(df) > 0, "All heatmap metrics have been hidden by the selected options.")
     )
     
-    # Re-apply factor order AFTER filtering
-    df$metric <- factor(df$metric, levels = intersect(METRIC_COLS, unique(df$metric)))
+    # Keep metric order bottom->top: ds_avg (if present), then DS_1minus ... DS_10plus
+    ordered_metrics <- c(
+      setdiff("ds_avg", metrics_to_drop),
+      intersect(c("DS_1minus","DS_1to2","DS_2to3","DS_3to4","DS_4to5",
+                  "DS_5to6","DS_6to7","DS_7to8","DS_8to9","DS_9to10","DS_10plus"),
+                unique(df$metric))
+    )
+    ordered_metrics <- intersect(ordered_metrics, unique(df$metric))
+    df$metric <- factor(df$metric, levels = ordered_metrics)
     
-    ggplot2::ggplot(df, aes(x = sample_id, y = metric, fill = value)) +
+    # Labels inside DS_* tiles
+    df <- df %>%
+      dplyr::mutate(
+        is_ds_bin = grepl("^DS_", metric),
+        label = dplyr::if_else(
+          is_ds_bin & is.finite(value),
+          format(round(value), big.mark = ",", trim = TRUE, scientific = FALSE),
+          NA_character_
+        )
+      )
+    
+    n_samples <- length(unique(df$sample_id))
+    txt_size <- if (n_samples <= 15) 4.8 else if (n_samples <= 30) 4.0 else if (n_samples <= 60) 3.2 else 2.6
+    
+    # LEFT: per-facet arrow plot
+    arrow_df <- df |>
+      dplyr::distinct(token) |>
+      dplyr::mutate(x = 1, ymin = 1, ymax = length(levels(df$metric)),
+                    y_low = 1, y_high = length(levels(df$metric)))
+    
+    p_arrow <- ggplot2::ggplot() +
+      ggplot2::geom_segment(
+        data = arrow_df,
+        ggplot2::aes(x = 1, xend = 1, y = ymin, yend = ymax),
+        inherit.aes = FALSE,
+        color = "grey20",
+        linewidth = 0.8,
+        arrow = grid::arrow(length = grid::unit(7, "pt"), type = "closed")
+      ) +
+      ggplot2::geom_text(
+        data = arrow_df,
+        ggplot2::aes(x = 1, y = y_low, label = "low damage"),
+        inherit.aes = FALSE,
+        hjust = 0.5, vjust = 1.2,
+        color = "grey20", size = 3.5, fontface = "bold"
+      ) +
+      ggplot2::geom_text(
+        data = arrow_df,
+        ggplot2::aes(x = 1, y = y_high, label = "high damage"),
+        inherit.aes = FALSE,
+        hjust = 0.5, vjust = -0.2,
+        color = "grey20", size = 3.5, fontface = "bold"
+      ) +
+      ggplot2::scale_y_continuous(
+        limits = c(1, length(levels(df$metric))),
+        expand = expansion(mult = c(0.05, 0.05))
+      ) +
+      ggplot2::facet_wrap(~ token, ncol = 1) +
+      ggplot2::coord_cartesian(clip = "off") +
+      ggplot2::theme_void(base_size = 12) +
+      ggplot2::theme(plot.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5))
+    
+    # RIGHT: main heatmap
+    p_heat <- ggplot2::ggplot(df, ggplot2::aes(x = sample_id, y = metric, fill = value)) +
       ggplot2::geom_tile(color = "grey80") +
+      ggplot2::geom_text(
+        data = dplyr::filter(df, !is.na(label) & label != ""),
+        ggplot2::aes(label = label),
+        color = "white", size = txt_size, fontface = "bold"
+      ) +
       ggplot2::scale_fill_viridis_c(option = "C", na.value = "white") +
       ggplot2::labs(x = "sample_id", y = NULL, fill = "Value") +
       ggplot2::facet_wrap(~ token, ncol = 1, scales = "free_x") +
@@ -441,22 +505,26 @@ server <- function(input, output, session) {
       ggplot2::theme(
         axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
         panel.grid = ggplot2::element_blank(),
-        strip.text = ggplot2::element_text(face = "bold")
+        strip.text = ggplot2::element_text(face = "bold"),
+        plot.margin = ggplot2::margin(t = 5, r = 10, b = 5, l = 0)
       )
+    
+    # Compose side-by-side with patchwork
+    (p_arrow | p_heat) + patchwork::plot_layout(widths = c(0.10, 0.90))
   })
   
-  
-  output$downloadTargets <- downloadHandler(
-    filename = function() paste0(input$prefix, "_targets.csv"),
+  output$heatmap <- renderPlot({
+    heatmap_plot()
+  }, height = 800)
+  output$downloadHeatmap <- downloadHandler(
+    filename = function() paste0(input$prefix, "_heatmap.png"),
     content = function(file) {
-      write_csv(results()$targets, file)
-    }
-  )
-  
-  output$downloadNonTargets <- downloadHandler(
-    filename = function() paste0(input$prefix, "_non_targets.csv"),
-    content = function(file) {
-      write_csv(results()$non_targets, file)
+      p <- heatmap_plot()
+      ggplot2::ggsave(
+        filename = file,
+        plot = p,
+        width = 11, height = 14, units = "in", dpi = 300, bg = "white"
+      )
     }
   )
 }
