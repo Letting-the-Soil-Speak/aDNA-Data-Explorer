@@ -1,11 +1,11 @@
-# app.R
+# app.R (Version 2 + status line) 20260202 16:00 
 library(shiny)
 library(dplyr)
 library(readr)
 library(DT)
 library(stringr)
 library(ggplot2)
-library(patchwork)  # for side-by-side plot composition
+library(patchwork)  # for plot composition
 
 options(shiny.maxRequestSize = 500 * 1024^2)  # 500 MB
 
@@ -24,7 +24,7 @@ ui <- fluidPage(
         "Upload Search CSV (optional: names and/or taxid_at_target_level)",
         accept = ".csv", multiple = FALSE
       ),
-      # <-- MOVED: Search CSV instructions directly under the Search CSV input -->
+      # Search CSV instructions
       tags$div(
         style = "color:#555; margin-top:-8px; margin-bottom:10px;",
         "If provided, the Search CSV may contain Latin names (any of Domain→Species) ",
@@ -38,7 +38,7 @@ ui <- fluidPage(
                     "Threshold filter" = "threshold")
       ),
       
-      # Search instructions + invert toggle (kept, but removed the old helpText from here)
+      # Search mode options
       conditionalPanel(
         condition = "input.mode == 'search'",
         checkboxInput(
@@ -50,14 +50,14 @@ ui <- fluidPage(
           tags$summary("Search CSV format (click to expand)"),
           tags$div(
             HTML(paste0(
-              "&lt;ul&gt;",
-              "&lt;li&gt;&lt;b&gt;Recommended headers&lt;/b&gt;: &lt;code&gt;Domain&lt;/code&gt;, &lt;code&gt;Kingdom&lt;/code&gt;, &lt;code&gt;Phylum&lt;/code&gt;, &lt;code&gt;Class&lt;/code&gt;, ",
-              "&lt;code&gt;Order&lt;/code&gt;, &lt;code&gt;Family&lt;/code&gt;, &lt;code&gt;Genus&lt;/code&gt;, &lt;code&gt;Species&lt;/code&gt;, ",
-              "and/or &lt;code&gt;taxid_at_target_level&lt;/code&gt;.&lt;/li&gt;",
-              "&lt;li&gt;&lt;b&gt;Matching&lt;/b&gt;: exact, case-insensitive for names; tax IDs must be all digits.&lt;/li&gt;",
-              "&lt;li&gt;&lt;b&gt;Multiple columns/rows supported&lt;/b&gt;: all non-empty cells in the file are collected as search tokens.&lt;/li&gt;",
-              "&lt;li&gt;&lt;b&gt;Examples&lt;/b&gt;:&lt;/li&gt;",
-              "&lt;/ul&gt;"
+              "<ul>",
+              "<li><b>Recommended headers</b>: <code>Domain</code>, <code>Kingdom</code>, <code>Phylum</code>, <code>Class</code>, ",
+              "<code>Order</code>, <code>Family</code>, <code>Genus</code>, <code>Species</code>, ",
+              "and/or <code>taxid_at_target_level</code>.</li>",
+              "<li><b>Matching</b>: exact, case-insensitive for names; tax IDs must be all digits.</li>",
+              "<li><b>Multiple columns/rows supported</b>: all non-empty cells in the file are collected as search tokens.</li>",
+              "<li><b>Examples</b>:</li>",
+              "</ul>"
             )),
             tags$pre(
               "taxid_at_target_level\n",
@@ -83,7 +83,6 @@ ui <- fluidPage(
         )
       ),
       
-      
       conditionalPanel(
         condition = "input.mode == 'threshold'",
         selectInput("column", "Column to filter:",
@@ -93,7 +92,58 @@ ui <- fluidPage(
       
       hr(),
       h4("Pre-filters (apply to all files)"),
-      numericInput("minDamage", "Remove rows with a damage score < X", value = 0),
+      checkboxInput("enableDamageFilter", "Enable damage pre-filter", value = FALSE),
+      conditionalPanel(
+        condition = "input.enableDamageFilter",
+        numericInput("minDamage", "Keep rows with ds_avg ≥ X", value = 2.0, min = 0, step = 0.1)
+      ),
+      # NEW: status line so users always know if the pre-filter is active
+      uiOutput("prefilterStatus"),
+      
+      # Explanation block
+      tags$details(
+        tags$summary("What does the damage pre-filter do?"),
+        tags$div(style = "margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;"),
+        tags$pre("
+Pipeline:
+  Target CSV
+     |
+     v
+  [PRE-FILTER: keep rows where ds_avg ≥ X]
+     |
+     v
+  Search/Threshold logic
+     |
+     v
+  Target vs Non-target split
+     |
+     v
+  Summaries + Heatmaps
+
+• Rows that fail the pre-filter are removed before any matching, counts, or heatmaps.
+• Heatmap tiles show DS_* read counts only from rows that passed the pre-filter.
+• ds_avg is used to filter but is not shown in the heatmap."),
+        tags$pre("
+Behavior:
+  If X is blank or 0 → the filter is OFF (keeps all rows).
+  If X > 0           → keeps only rows with ds_avg ≥ X. Rows with NA ds_avg are dropped."),
+        tags$pre("
+Quick test (example):
+  Input rows:
+    sample_id, ds_avg, DS_3to4
+    S1, 0.3,   40
+    S1, 2.1,   90
+    S2, 1.9,   60
+
+  Set X = 2.0:
+    Kept: ds_avg 2.1 → S1 only
+    Removed: ds_avg 0.3 and 1.9 → S1 (0.3), S2 (1.9)
+
+  Effects:
+    • Heatmap shows DS_* from S1 (2.1 row) only
+    • S2 disappears from heatmap
+    • Counts decrease accordingly")
+      ),
       
       hr(),
       textInput("prefix", "Output prefix", value = "results"),
@@ -101,18 +151,15 @@ ui <- fluidPage(
       downloadButton("downloadNonTargets", "Download Non-target(s) CSV")
     ),
     
-    
     mainPanel(
       h3("Summary"),
       tableOutput("summaryTable"),
       hr(),
       h3("Damage Score Heatmap (per target token)"),
-      helpText("Rows = damage metrics (ds_avg and DS bins), Columns = sample_id. ds_avg shows mean per sample; DS_* bins show sums per sample."),
+      helpText("Rows = DS bins (DS_1minus ... DS_10plus), Columns = sample_id. Tiles show read counts. Each panel has its own color key. "),
       conditionalPanel(
         condition = "input.mode == 'search'",
         checkboxInput("hide_ds1minus", "Hide DS_1minus from heatmap", FALSE),
-        checkboxInput("hide_dsavg",   "Hide ds_avg from heatmap",   FALSE),
-        # High-quality PNG download
         downloadButton("downloadHeatmap", "Download heatmap (PNG, 300 dpi)")
       ),
       plotOutput("heatmap", height = "800px")
@@ -124,8 +171,10 @@ server <- function(input, output, session) {
   
   TAX_COLS_CANON <- c("Domain","Kingdom","Phylum","Class","Order","Family","Genus","Species")
   TAXID_COL <- "taxid_at_target_level"
-  METRIC_COLS <- c("ds_avg","DS_1minus","DS_1to2","DS_2to3","DS_3to4","DS_4to5",
-                   "DS_5to6","DS_6to7","DS_7to8","DS_8to9","DS_9to10","DS_10plus")
+  METRIC_COLS_ALL <- c("ds_avg","DS_1minus","DS_1to2","DS_2to3","DS_3to4","DS_4to5",
+                       "DS_5to6","DS_6to7","DS_7to8","DS_8to9","DS_9to10","DS_10plus")
+  HEATMAP_METRICS <- c("DS_1minus","DS_1to2","DS_2to3","DS_3to4","DS_4to5",
+                       "DS_5to6","DS_6to7","DS_7to8","DS_8to9","DS_9to10","DS_10plus")
   
   # --- Helpers ---
   recalc_percent <- function(df) {
@@ -159,9 +208,10 @@ server <- function(input, output, session) {
     list(ids = ids, names = names, all_tokens = unique(flat))
   }
   
-  # Pre-filter now uses ds_avg
-  apply_prefilters <- function(df, minDamage) {
+  # Pre-filter now uses ds_avg with explicit toggle
+  apply_prefilters <- function(df, minDamage, enabled) {
     if (is.null(df) || nrow(df) == 0) return(df)
+    if (!isTRUE(enabled)) return(df)  # OFF → do nothing
     if ("ds_avg" %in% names(df)) {
       df$ds_avg <- suppressWarnings(as.numeric(df$ds_avg))
       if (!is.null(minDamage) && is.finite(minDamage) && minDamage > 0) {
@@ -220,7 +270,7 @@ server <- function(input, output, session) {
       target[[TAXID_COL]] <- as.character(target[[TAXID_COL]])
     }
     
-    target <- apply_prefilters(target, input$minDamage)
+    target <- apply_prefilters(target, input$minDamage, input$enableDamageFilter)
     
     empty_like_target <- target[0, , drop = FALSE]
     
@@ -282,45 +332,38 @@ server <- function(input, output, session) {
           }
         }
         
-        # Build heatmap df (always reflects matches to tokens, not the inverted set)
-        present_metrics <- intersect(METRIC_COLS, names(target))
-        if (length(token_list) > 0 && length(present_metrics) > 0) {
+        # Build heatmap df (DS_* only; ds_avg excluded)
+        present_heat_metrics <- intersect(HEATMAP_METRICS, names(target))
+        if (length(token_list) > 0 && length(present_heat_metrics) > 0) {
           heatmap_list <- list()
           for (tok in token_list) {
             mt <- match_token(target, tok, tax_cols)
             if (sum(mt$mask, na.rm = TRUE) == 0) next
             df_tok <- target[mt$mask, , drop = FALSE]
             # Coerce metrics to numeric
-            for (mc in present_metrics) {
+            for (mc in present_heat_metrics) {
               df_tok[[mc]] <- suppressWarnings(as.numeric(df_tok[[mc]]))
             }
-            if ("ds_avg" %in% present_metrics) {
-              summarised <- df_tok %>%
-                group_by(sample_id) %>%
-                summarise(
-                  ds_avg = mean(ds_avg, na.rm = TRUE),
-                  across(all_of(setdiff(present_metrics, "ds_avg")), ~ sum(.x, na.rm = TRUE)),
-                  .groups = "drop"
-                )
-            } else {
-              summarised <- df_tok %>%
-                group_by(sample_id) %>%
-                summarise(
-                  across(all_of(present_metrics), ~ sum(.x, na.rm = TRUE)),
-                  .groups = "drop"
-                )
-            }
+            summarised <- df_tok %>%
+              group_by(sample_id) %>%
+              summarise(
+                across(all_of(present_heat_metrics), ~ sum(.x, na.rm = TRUE)),
+                .groups = "drop"
+              )
             summarised$token <- tok
             heatmap_list[[length(heatmap_list) + 1]] <- summarised %>%
-              tidyr::pivot_longer(cols = all_of(present_metrics),
-                                  names_to = "metric", values_to = "value")
+              tidyr::pivot_longer(
+                cols = all_of(present_heat_metrics),
+                names_to = "metric",
+                values_to = "value"
+              )
           }
           if (length(heatmap_list) > 0) {
             token_heatmap_df <- bind_rows(heatmap_list)
-            # order metrics in a nice left-to-right order
+            # enforce DS_* order (bottom -> top)
             token_heatmap_df$metric <- factor(
               token_heatmap_df$metric,
-              levels = intersect(METRIC_COLS, unique(token_heatmap_df$metric))
+              levels = intersect(HEATMAP_METRICS, unique(token_heatmap_df$metric))
             )
           }
         }
@@ -396,7 +439,7 @@ server <- function(input, output, session) {
     results()$counts
   }, digits = 4)
   
-  # Reusable plot object so we can render and also export
+  # Build combined plot composed of separate per-token heatmaps (each with its own legend)
   heatmap_plot <- reactive({
     req(results())
     df <- results()$heatmap_df
@@ -406,116 +449,106 @@ server <- function(input, output, session) {
       need(!is.null(df) && nrow(df) > 0, "Upload a Search CSV with tokens that match rows to see the heatmap.")
     )
     
-    # Discrete sample_id (avoid numeric gaps)
-    df$sample_id <- as.character(df$sample_id)
-    sample_levels <- sort(unique(df$sample_id))
-    df$sample_id <- factor(df$sample_id, levels = sample_levels)
-    
-    # Metric ordering / filtering (honor toggles)
-    METRIC_COLS <- c(
-      "ds_avg",
-      "DS_1minus","DS_1to2","DS_2to3","DS_3to4","DS_4to5",
-      "DS_5to6","DS_6to7","DS_7to8","DS_8to9","DS_9to10","DS_10plus"
-    )
-    
+    # Optionally hide DS_1minus
     metrics_to_drop <- character(0)
     if (isTRUE(input$hide_ds1minus)) metrics_to_drop <- c(metrics_to_drop, "DS_1minus")
-    if (isTRUE(input$hide_dsavg))    metrics_to_drop <- c(metrics_to_drop, "ds_avg")
-    
     df <- dplyr::filter(df, !metric %in% metrics_to_drop)
-    
     validate(
       need(nrow(df) > 0, "All heatmap metrics have been hidden by the selected options.")
     )
     
-    # Keep metric order bottom->top: ds_avg (if present), then DS_1minus ... DS_10plus
-    ordered_metrics <- c(
-      setdiff("ds_avg", metrics_to_drop),
-      intersect(c("DS_1minus","DS_1to2","DS_2to3","DS_3to4","DS_4to5",
-                  "DS_5to6","DS_6to7","DS_7to8","DS_8to9","DS_9to10","DS_10plus"),
-                unique(df$metric))
-    )
+    # Ensure ordering bottom -> top
+    ordered_metrics <- c("DS_1minus","DS_1to2","DS_2to3","DS_3to4",
+                         "DS_4to5","DS_5to6","DS_6to7","DS_7to8",
+                         "DS_8to9","DS_9to10","DS_10plus")
     ordered_metrics <- intersect(ordered_metrics, unique(df$metric))
     df$metric <- factor(df$metric, levels = ordered_metrics)
     
-    # Labels inside DS_* tiles
+    # Labels for tiles (read counts for DS_* bins)
     df <- df %>%
       dplyr::mutate(
-        is_ds_bin = grepl("^DS_", metric),
-        label = dplyr::if_else(
-          is_ds_bin & is.finite(value),
-          format(round(value), big.mark = ",", trim = TRUE, scientific = FALSE),
-          NA_character_
+        label = dplyr::if_else(is.finite(value),
+                               format(round(value), big.mark = ",", trim = TRUE, scientific = FALSE),
+                               NA_character_)
+      )
+    
+    tokens <- unique(df$token)
+    plot_list <- list()
+    
+    for (tok in tokens) {
+      df_tok <- dplyr::filter(df, token == tok)
+      if (nrow(df_tok) == 0) next
+      
+      # Discrete sample order (sorted)
+      df_tok$sample_id <- as.character(df_tok$sample_id)
+      sample_levels <- sort(unique(df_tok$sample_id))
+      df_tok$sample_id <- factor(df_tok$sample_id, levels = sample_levels)
+      
+      # Adaptive text size by #samples
+      n_samples <- length(sample_levels)
+      txt_size <- if (n_samples <= 15) 4.8 else if (n_samples <= 30) 4.0 else if (n_samples <= 60) 3.2 else 2.6
+      
+      n_metrics <- length(levels(df_tok$metric))
+      # Left arrow (per-token)
+      p_arrow <- ggplot2::ggplot() +
+        ggplot2::geom_segment(
+          ggplot2::aes(x = 1, xend = 1, y = 1, yend = n_metrics),
+          color = "grey20",
+          linewidth = 0.8,
+          arrow = grid::arrow(length = grid::unit(7, "pt"), type = "closed")
+        ) +
+        ggplot2::geom_text(
+          ggplot2::aes(x = 1, y = 1, label = "low damage"),
+          hjust = 0.5, vjust = 1.2,
+          color = "grey20", size = 3.5, fontface = "bold"
+        ) +
+        ggplot2::geom_text(
+          ggplot2::aes(x = 1, y = n_metrics, label = "high damage"),
+          hjust = 0.5, vjust = -0.2,
+          color = "grey20", size = 3.5, fontface = "bold"
+        ) +
+        ggplot2::scale_y_continuous(
+          limits = c(1, n_metrics),
+          expand = ggplot2::expansion(mult = c(0.05, 0.05))
+        ) +
+        ggplot2::coord_cartesian(clip = "off") +
+        ggplot2::theme_void(base_size = 12) +
+        ggplot2::theme(
+          plot.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5)
         )
-      )
+      
+      # Right heatmap (per-token), legend title "read count"
+      p_heat <- ggplot2::ggplot(df_tok, ggplot2::aes(x = sample_id, y = metric, fill = value)) +
+        ggplot2::geom_tile(color = "grey80") +
+        ggplot2::geom_text(
+          data = dplyr::filter(df_tok, !is.na(label) & label != ""),
+          ggplot2::aes(label = label),
+          color = "white", size = txt_size, fontface = "bold"
+        ) +
+        ggplot2::scale_fill_viridis_c(name = "read count", option = "C", na.value = "white") +
+        ggplot2::labs(x = "sample_id", y = NULL, title = paste0("Target token: ", tok)) +
+        ggplot2::theme_minimal(base_size = 12) +
+        ggplot2::theme(
+          axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
+          panel.grid = ggplot2::element_blank(),
+          plot.title = ggplot2::element_text(face = "bold", hjust = 0),
+          plot.margin = ggplot2::margin(t = 5, r = 10, b = 5, l = 0)
+        )
+      
+      row_plot <- (p_arrow | p_heat) + patchwork::plot_layout(widths = c(0.10, 0.90))
+      plot_list[[length(plot_list) + 1]] <- row_plot
+    }
     
-    n_samples <- length(unique(df$sample_id))
-    txt_size <- if (n_samples <= 15) 4.8 else if (n_samples <= 30) 4.0 else if (n_samples <= 60) 3.2 else 2.6
+    validate(need(length(plot_list) > 0, "No heatmap data available for the selected tokens/filters."))
     
-    # LEFT: per-facet arrow plot
-    arrow_df <- df |>
-      dplyr::distinct(token) |>
-      dplyr::mutate(x = 1, ymin = 1, ymax = length(levels(df$metric)),
-                    y_low = 1, y_high = length(levels(df$metric)))
-    
-    p_arrow <- ggplot2::ggplot() +
-      ggplot2::geom_segment(
-        data = arrow_df,
-        ggplot2::aes(x = 1, xend = 1, y = ymin, yend = ymax),
-        inherit.aes = FALSE,
-        color = "grey20",
-        linewidth = 0.8,
-        arrow = grid::arrow(length = grid::unit(7, "pt"), type = "closed")
-      ) +
-      ggplot2::geom_text(
-        data = arrow_df,
-        ggplot2::aes(x = 1, y = y_low, label = "low damage"),
-        inherit.aes = FALSE,
-        hjust = 0.5, vjust = 1.2,
-        color = "grey20", size = 3.5, fontface = "bold"
-      ) +
-      ggplot2::geom_text(
-        data = arrow_df,
-        ggplot2::aes(x = 1, y = y_high, label = "high damage"),
-        inherit.aes = FALSE,
-        hjust = 0.5, vjust = -0.2,
-        color = "grey20", size = 3.5, fontface = "bold"
-      ) +
-      ggplot2::scale_y_continuous(
-        limits = c(1, length(levels(df$metric))),
-        expand = expansion(mult = c(0.05, 0.05))
-      ) +
-      ggplot2::facet_wrap(~ token, ncol = 1) +
-      ggplot2::coord_cartesian(clip = "off") +
-      ggplot2::theme_void(base_size = 12) +
-      ggplot2::theme(plot.margin = ggplot2::margin(t = 5, r = 5, b = 5, l = 5))
-    
-    # RIGHT: main heatmap
-    p_heat <- ggplot2::ggplot(df, ggplot2::aes(x = sample_id, y = metric, fill = value)) +
-      ggplot2::geom_tile(color = "grey80") +
-      ggplot2::geom_text(
-        data = dplyr::filter(df, !is.na(label) & label != ""),
-        ggplot2::aes(label = label),
-        color = "white", size = txt_size, fontface = "bold"
-      ) +
-      ggplot2::scale_fill_viridis_c(option = "C", na.value = "white") +
-      ggplot2::labs(x = "sample_id", y = NULL, fill = "Value") +
-      ggplot2::facet_wrap(~ token, ncol = 1, scales = "free_x") +
-      ggplot2::theme_minimal(base_size = 12) +
-      ggplot2::theme(
-        axis.text.x = ggplot2::element_text(angle = 45, hjust = 1),
-        panel.grid = ggplot2::element_blank(),
-        strip.text = ggplot2::element_text(face = "bold"),
-        plot.margin = ggplot2::margin(t = 5, r = 10, b = 5, l = 0)
-      )
-    
-    # Compose side-by-side with patchwork
-    (p_arrow | p_heat) + patchwork::plot_layout(widths = c(0.10, 0.90))
+    # Stack per-token panels vertically. Each keeps its own legend.
+    patchwork::wrap_plots(plotlist = plot_list, ncol = 1)
   })
   
   output$heatmap <- renderPlot({
     heatmap_plot()
   }, height = 800)
+  
   output$downloadHeatmap <- downloadHandler(
     filename = function() paste0(input$prefix, "_heatmap.png"),
     content = function(file) {
@@ -527,6 +560,21 @@ server <- function(input, output, session) {
       )
     }
   )
+  
+  # NEW: status line renderer
+  output$prefilterStatus <- renderUI({
+    enabled <- isTRUE(input$enableDamageFilter)
+    X <- input$minDamage
+    style <- if (enabled) "color:#1a7f37;" else "color:#6a737d;"
+    msg <- if (enabled && is.finite(X) && !is.null(X) && X > 0) {
+      paste0("Damage pre-filter: ON (ds_avg ≥ ", X, ")")
+    } else if (enabled) {
+      "Damage pre-filter: ON, but X is 0 → no rows are removed"
+    } else {
+      "Damage pre-filter: OFF"
+    }
+    div(style = paste0("margin-top:6px; font-size: 12px; ", style), msg)
+  })
 }
 
 shinyApp(ui, server)
